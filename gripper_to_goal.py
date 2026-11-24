@@ -16,6 +16,7 @@ import dex_teleop_parameters as dt
 from multiprocessing import shared_memory
 import pprint as pp
 import robot_move as rm
+import wrist_angle_tracker as wat
 from copy import deepcopy
 
 
@@ -200,7 +201,6 @@ class GripperToGoal:
                                                                   deg2rad(upper_deg))
 
         self.robot_allowed_to_move = robot_allowed_to_move
-        self.drop_extreme_wrist_orientation_change = True
             
         # Initialize the filtered wrist orientation that is used to
         # command the robot. Simple exponential smoothing is used to
@@ -323,10 +323,13 @@ class GripperToGoal:
         # its 245 deg limit.
         self.debug_wrist_orientation = bool(os.environ.get('DEX_TELEOP_DEBUG_WRIST'))
 
-        self.max_allowed_wrist_yaw_change = dt.max_allowed_wrist_yaw_change
-        self.max_allowed_wrist_roll_change = dt.max_allowed_wrist_roll_change
-        self.max_consecutive_wrist_rejections = dt.max_consecutive_wrist_rejections
-        self.consecutive_wrist_rejections = 0
+        self.wrist_trackers = {
+            name: wat.WristAngleTracker(*self.wrist_joint_limits[name],
+                                        max_step=dt.max_wrist_step,
+                                        max_overshoot=dt.max_wrist_overshoot,
+                                        max_gap_s=dt.max_wrist_tracking_gap_s,
+                                        max_rejections=dt.max_wrist_rejections)
+            for name in ('wrist_yaw_joint', 'wrist_roll_joint')}
     
 
     def __del__(self):
@@ -422,149 +425,63 @@ class GripperToGoal:
             # extrinsic rotations
             ypr = r.as_euler('ZXY', degrees=False)
             
-            wrist_yaw = angle_diff_rad(ypr[0] + np.pi, 0.0)
-            lower_limit, upper_limit = self.wrist_joint_limits['wrist_yaw_joint']
-            if (wrist_yaw < lower_limit):
-                wrist_yaw = wrist_yaw + (2.0*np.pi)
-                
-            # The yaw and roll offsets above are a rigid reframing of the
+            # The yaw and roll offsets of pi are a rigid reframing of the
             # marker pose: Rz(180) * R * Ry(180) reproduces (yaw+pi, pitch,
-            # roll+pi) exactly, and leaves pitch untouched. So the negation
-            # here is not part of that reframing - it reflects the Stretch 4
-            # wrist pitch joint turning the opposite way to the Stretch 3 one.
-            # Determined by observing the robot: without it the gripper
-            # pitches away from the direction the tongs are tilted.
+            # roll+pi) exactly, and leaves pitch untouched.
+            now = time.monotonic()
+            yaw_tracker = self.wrist_trackers['wrist_yaw_joint']
+            roll_tracker = self.wrist_trackers['wrist_roll_joint']
+            wrist_yaw = yaw_tracker.update(ypr[0] + np.pi, now)
+            wrist_roll = roll_tracker.update(ypr[2] + np.pi, now)
+
+            # The negation is not part of the reframing above - the Stretch 4
+            # wrist pitch joint turns the opposite way to the Stretch 3 one.
+            # Without it the gripper pitches away from the direction the
+            # tongs are tilted.
             wrist_pitch = -ypr[1]
 
-            # angle_diff_rad wraps into [-pi, pi], but the roll joint travels
-            # from -65 to +245 deg. Without this the wrapped values below the
-            # lower limit can never reach the +180..+245 band, which cost most
-            # of the joint's range. Same rescue wrist_yaw gets above.
-            wrist_roll = angle_diff_rad(ypr[2] + np.pi, 0.0)
-            lower_limit, upper_limit = self.wrist_joint_limits['wrist_roll_joint']
-            if (wrist_roll < lower_limit):
-                wrist_roll = wrist_roll + (2.0*np.pi)
+            # Out of range pitch holds its last good value rather than
+            # clamping, so a one-frame marker glitch is ignored instead of
+            # becoming a legal command away from where the wrist is.
+            pitch_out_of_range = False
+            lower_limit, upper_limit = self.wrist_joint_limits['wrist_pitch_joint']
+            if not (lower_limit <= wrist_pitch <= upper_limit):
+                pitch_out_of_range = True
+                previous = self.prev_commanded_wrist_orientation['wrist_pitch_joint']
+                # Nothing commanded yet, so there is no good value to hold.
+                wrist_pitch = (previous if previous is not None else
+                               min(upper_limit, max(lower_limit, wrist_pitch)))
 
             if self.debug_wrist_orientation:
                 print('___________')
-                print('wrist_yaw, wrist_pitch, wrist_roll = {:.2f}, {:.2f}, {:.2f} deg'.format((180.0 * (wrist_yaw/np.pi)),
-                                                                                               (180.0 * (wrist_pitch/np.pi)),
-                                                                                               (180.0 * (wrist_roll/np.pi))))
+                for label, tracker in (('yaw', yaw_tracker), ('roll', roll_tracker)):
+                    status = ''
+                    if tracker.rejected:
+                        status = '  glitch rejected ({:d})'.format(tracker.rejections)
+                    elif tracker.overshoot() > 0.0:
+                        status = '  at limit, {:.1f} deg past'.format(np.rad2deg(tracker.overshoot()))
+                    print('wrist_{}: raw {:.1f}, tracked {:.1f}, command {:.1f} deg{}'.format(
+                        label, np.rad2deg(tracker.prev_raw), np.rad2deg(tracker.angle),
+                        np.rad2deg(tracker.command()), status))
+                print('wrist_pitch: command {:.1f} deg{}'.format(
+                    np.rad2deg(wrist_pitch),
+                    '  out of range, holding last good value' if pitch_out_of_range else ''))
 
-            # Clamp out-of-range angles rather than discarding the frame.
-            #
-            # Each wrist joint spans 310 deg of a 360 deg circle, so 50 deg of
-            # orientations have no valid joint angle at all - neither the
-            # wrapped value nor that value plus 360 lands inside the range.
-            # Those poses are simply unreachable, which is a property of the
-            # hardware rather than something to solve here.
-            #
-            # What did need solving: one unreachable joint used to drop the
-            # whole orientation frame, so pitch and roll stopped responding too
-            # for as long as the operator held the pose. Clamping lets the
-            # reachable joints keep tracking while the unreachable one rests at
-            # its limit, which is what hitting a joint limit should feel like.
-            # Hold the joint's last good value rather than clamping to the
-            # limit. The two differ by about a degree when the operator simply
-            # rotates past the limit, but they differ a lot for a one-frame
-            # marker glitch: clamping turns a wild reading into a legal command
-            # well away from where the wrist is, and the extreme-change guard
-            # below is far too loose (162 deg) to catch it. Seen on 4032 as a
-            # single frame of yaw 271 between 212 and 165 - a 33 deg twitch
-            # once clamped. Holding the previous value ignores it entirely.
-            limits_violated = False
-            limited = []
-            for name, value in (('wrist_yaw_joint', wrist_yaw),
-                                ('wrist_pitch_joint', wrist_pitch),
-                                ('wrist_roll_joint', wrist_roll)):
-                lower_limit, upper_limit = self.wrist_joint_limits[name]
-                if lower_limit <= value <= upper_limit:
-                    limited.append(value)
-                    continue
-                limits_violated = True
-                previous = self.prev_commanded_wrist_orientation[name]
-                # Nothing commanded yet, so there is no good value to hold.
-                limited.append(previous if previous is not None else
-                               min(upper_limit, max(lower_limit, value)))
-            wrist_yaw, wrist_pitch, wrist_roll = limited
+            new_wrist_orientation = np.array([wrist_yaw, wrist_pitch, wrist_roll])
 
+            # Use exponential smoothing to filter the wrist
+            # orientation configuration used to command the
+            # robot.
+            self.filtered_wrist_orientation = (((1.0 - self.wrist_orientation_filter) * self.filtered_wrist_orientation) +
+                                               (self.wrist_orientation_filter * new_wrist_orientation))
 
-            ################################################################
-            # DROP GRIPPER ORIENTATION GOALS WITH LARGE JOINT ANGLE CHANGES
-            #
-            # Dropping goals that result in extreme changes in joint
-            # angles over a single time step avoids the nearly 360
-            # degree rotation in an opposite direction of motion that
-            # can occur when a goal jumps across a joint limit for a
-            # joint with a large range of motion like the roll joint.
-            #
-            # This also reduces the potential for unexpected wrist
-            # motions near gimbal lock when the yaw and roll axes are
-            # aligned (i.e., the gripper is pointed down to the
-            # ground). Goals representing slow motions that traverse
-            # near this gimbal lock region can still result in the
-            # gripper approximately going upside down in a manner
-            # similar to a pendulum, but this results in large yaw
-            # joint motions and is prevented at high speeds due to
-            # joint angles that differ significantly between time
-            # steps. Inverting this motion must also be performed at
-            # low speeds or the gripper will become stuck and need to
-            # traverse a trajectory around the gimbal lock region.
-            #
-            extreme_difference_violated = False
-            if self.drop_extreme_wrist_orientation_change:
-                prev_wrist_yaw = self.prev_commanded_wrist_orientation['wrist_yaw_joint']
-                if prev_wrist_yaw is not None:
-                    diff = abs(wrist_yaw - prev_wrist_yaw)
-                    if diff > self.max_allowed_wrist_yaw_change:
-                        print('extreme wrist_yaw change of {:.2f} deg'.format((180.0 * (diff/np.pi))))
-                        extreme_difference_violated = True
-                prev_wrist_roll = self.prev_commanded_wrist_orientation['wrist_roll_joint']
-                if prev_wrist_roll is not None:
-                    diff = abs(wrist_roll - prev_wrist_roll)
-                    if diff > self.max_allowed_wrist_roll_change:
-                        print('extreme wrist_roll change of {:.2f} deg'.format((180.0 * (diff/np.pi))))
-                        extreme_difference_violated = True
-            #
-            # The guard compares against the last *accepted* command and does
-            # not update that reference while it rejects, so a real
-            # discontinuity would leave it comparing against a stale value
-            # indefinitely. An orientation that survives several frames is
-            # where the hand actually is, so give up and resync to it.
-            if extreme_difference_violated:
-                self.consecutive_wrist_rejections += 1
-                if self.consecutive_wrist_rejections >= self.max_consecutive_wrist_rejections:
-                    if self.debug_wrist_orientation:
-                        print('wrist orientation held for {:d} frames, resyncing'.format(
-                            self.consecutive_wrist_rejections))
-                    extreme_difference_violated = False
-            else:
-                self.consecutive_wrist_rejections = 0
-            #
-            ################################################################
+            new_goal_configuration['wrist_yaw_joint'] = self.filtered_wrist_orientation[0]
+            new_goal_configuration['wrist_pitch_joint'] = self.filtered_wrist_orientation[1]
+            new_goal_configuration['wrist_roll_joint'] = self.filtered_wrist_orientation[2]
 
-            if self.debug_wrist_orientation:
-                if limits_violated:
-                    print('A wrist angle was out of range; holding its last good value.')
-
-            # limits_violated no longer blocks the command - the angles above
-            # have already been clamped into range.
-            if not extreme_difference_violated:
-                new_wrist_orientation = np.array([wrist_yaw, wrist_pitch, wrist_roll])
-                    
-                # Use exponential smoothing to filter the wrist
-                # orientation configuration used to command the
-                # robot.
-                self.filtered_wrist_orientation = (((1.0 - self.wrist_orientation_filter) * self.filtered_wrist_orientation) +
-                                                   (self.wrist_orientation_filter * new_wrist_orientation))
-                
-                new_goal_configuration['wrist_yaw_joint'] = self.filtered_wrist_orientation[0]
-                new_goal_configuration['wrist_pitch_joint'] = self.filtered_wrist_orientation[1]
-                new_goal_configuration['wrist_roll_joint'] = self.filtered_wrist_orientation[2]
-
-                self.prev_commanded_wrist_orientation = {'wrist_yaw_joint':self.filtered_wrist_orientation[0],
-                                                         'wrist_pitch_joint':self.filtered_wrist_orientation[1],
-                                                         'wrist_roll_joint':self.filtered_wrist_orientation[2]}
+            self.prev_commanded_wrist_orientation = {'wrist_yaw_joint':self.filtered_wrist_orientation[0],
+                                                     'wrist_pitch_joint':self.filtered_wrist_orientation[1],
+                                                     'wrist_roll_joint':self.filtered_wrist_orientation[2]}
 
             # Convert from the absolute goal for the mobile
             # base to an incremental move to be performed

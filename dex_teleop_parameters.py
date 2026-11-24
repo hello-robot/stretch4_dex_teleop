@@ -127,46 +127,28 @@ wrist_pitch_lower_limit =  -0.8 * (np.pi/2.0)
 use_robot_client = True
 
 
-# DROP GRIPPER ORIENTATION GOALS WITH LARGE JOINT ANGLE CHANGES
+# WRIST YAW AND ROLL TRACKING
 #
-# Dropping goals that result in extreme changes in joint
-# angles over a single time step avoids the nearly 360
-# degree rotation in an opposite direction of motion that
-# can occur when a goal jumps across a joint limit for a
-# joint with a large range of motion like the roll joint.
-#
-# This also reduces the potential for unexpected wrist
-# motions near gimbal lock when the yaw and roll axes are
-# aligned (i.e., the gripper is pointed down to the
-# ground). Goals representing slow motions that traverse
-# near this gimbal lock region can still result in the
-# gripper approximately going upside down in a manner
-# similar to a pendulum, but this results in large yaw
-# joint motions and is prevented at high speeds due to
-# joint angles that differ significantly between time
-# steps. Inverting this motion must also be performed at
-# low speeds or the gripper will become stuck and need to
-# traverse a trajectory around the gimbal lock region.
-#
-#max_allowed_wrist_yaw_change = np.pi/2.0
-#max_allowed_wrist_roll_change = np.pi/2.0
-max_allowed_wrist_yaw_change = 1.8 * (np.pi/2.0)
-max_allowed_wrist_roll_change = 1.8 * (np.pi/2.0)
+# Yaw and roll follow the tongs continuously and are clipped to the joint
+# range, so turning past a limit holds the joint there (see
+# wrist_angle_tracker.py).
 
+# Largest change in one frame accepted as real tongs motion. A bigger jump is
+# treated as a marker glitch and ignored.
+max_wrist_step = np.deg2rad(45.0)
 
-# How many consecutive frames the guard above may reject before it gives up and
-# accepts the new orientation.
-#
-# The guard compares against the last *accepted* command, so while it rejects it
-# never updates its reference. A genuine discontinuity - the Euler decomposition
-# flipping branch near large pitch, say - therefore leaves it comparing against a
-# stale value forever, and the wrist stays frozen until the operator happens to
-# rotate back. Observed on stretch-se4-4032: ~50 frames (about 4 s) of
-# 'extreme wrist_yaw change' while the hand was holding still.
-#
-# An orientation that persists for several frames is where the hand actually is,
-# not a one-frame glitch, so resync to it.
-max_consecutive_wrist_rejections = 4
+# Consecutive frames over max_wrist_step after which the new reading is
+# accepted as where the tongs really are.
+max_wrist_rejections = 3
+
+# How far past a limit the tongs may be turned and still have to be turned
+# back the same amount before the joint moves again.
+max_wrist_overshoot = np.deg2rad(180.0)
+
+# A pause between frames longer than this (marker hidden, for example) is a
+# gap in tracking, and the first step after it is not checked against
+# max_wrist_step.
+max_wrist_tracking_gap_s = 0.5
 
         
 # This is the weight between 0.0 and 1.0 multiplied by the current

@@ -64,13 +64,57 @@ def test_persistent_jump_is_accepted():
     assert out[-1] == pytest.approx(92.0)
 
 
-def test_gap_accepts_large_jump_on_nearest_branch():
+def hide_and_return(tracker, angle_deg):
+    """Marker out of view for a second, back at angle_deg (any wrapping)."""
+    return np.rad2deg(tracker.update(np.deg2rad(angle_deg), tracker.last_time + 1.0))
+
+
+@pytest.mark.parametrize('back_at', [60.0, 120.0, 180.0, 190.0, 200.0,
+                                     230.0, 245.0, -30.0, -65.0])
+def test_gap_starts_again_from_absolute_angle(back_at):
     tracker = make_tracker()
-    run(tracker, [200.0, 240.0])
-    # Marker hidden for a second while the tongs turn to 300 (in the
-    # unreachable band): the joint holds at the upper limit, not -65.
-    command = np.rad2deg(tracker.update(np.deg2rad(300.0), 1.0 + DT))
-    assert command == pytest.approx(245.0)
+    run(tracker, [10.0, 10.0])
+    assert hide_and_return(tracker, back_at) == pytest.approx(back_at)
+    assert tracker.overshoot() == pytest.approx(0.0)
+
+
+def test_gap_in_unreachable_band_goes_to_nearest_limit():
+    tracker = make_tracker()
+    run(tracker, [10.0, 10.0])
+    assert hide_and_return(tracker, 255.0) == pytest.approx(245.0)
+    assert hide_and_return(tracker, 10.0) == pytest.approx(10.0)
+    assert hide_and_return(tracker, -75.0) == pytest.approx(-65.0)
+    assert hide_and_return(tracker, 0.0) == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize('back_at', [0.0, 30.0, 60.0, 100.0])
+def test_gap_just_past_upper_limit_resumes_at_everyday_angles(back_at):
+    tracker = make_tracker()
+    run(tracker, sweep(200.0, 255.0))           # 10 deg past 245
+    assert hide_and_return(tracker, back_at) == pytest.approx(back_at)
+
+
+def test_gap_while_past_limit_keeps_holding_if_still_past():
+    tracker = make_tracker()
+    run(tracker, sweep(0.0, -215.0))            # 150 deg past -65
+    # Tongs back at the same angle: -215 reads as 145, which is in range,
+    # but the joint keeps holding at -65.
+    assert hide_and_return(tracker, -215.0) == pytest.approx(-65.0)
+    assert np.rad2deg(tracker.overshoot()) == pytest.approx(150.0)
+
+
+def test_gap_while_past_limit_resumes_if_back_in_range():
+    tracker = make_tracker()
+    run(tracker, sweep(0.0, -215.0))            # 150 deg past -65
+    assert hide_and_return(tracker, 0.0) == pytest.approx(0.0)
+    assert tracker.overshoot() == pytest.approx(0.0)
+
+
+def test_gap_past_upper_limit_does_not_swing_to_lower():
+    tracker = make_tracker()
+    run(tracker, sweep(200.0, 285.0))           # 40 deg past 245
+    # 285 reads as -75, nearer -65 than 245, but the joint keeps holding.
+    assert hide_and_return(tracker, 285.0) == pytest.approx(245.0)
 
 
 @pytest.mark.parametrize('raw, expected', [(100.0, 100.0), (-100.0, 245.0),

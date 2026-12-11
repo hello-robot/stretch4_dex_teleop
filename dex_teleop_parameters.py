@@ -146,8 +146,9 @@ max_wrist_rejections = 3
 max_wrist_overshoot = np.deg2rad(180.0)
 
 # A pause between frames longer than this (marker hidden, for example) is a
-# gap in tracking, and the first step after it is not checked against
-# max_wrist_step.
+# gap in tracking. After a gap yaw and roll start again from the tongs'
+# absolute angle, as at startup, unless the joint was held past a limit and
+# the tongs are still past it.
 max_wrist_tracking_gap_s = 0.5
 
         
